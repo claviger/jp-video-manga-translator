@@ -38,7 +38,7 @@ Everything is optional except Python tooling. Pick the row that matches what you
 |---|---|---|
 | English subtitles for videos | `--video` | an LLM server, ffmpeg |
 | Japanese subtitles only (no translation) | `--video` | ffmpeg |
-| Decensored + English-subtitled videos | `--video` | an LLM server, ffmpeg, Jasna |
+| Decensored + English-subtitled videos | `--video` | an LLM server, ffmpeg, Jasna or kukkiri |
 | Manga translation in Chrome | `--manga` | an LLM server, Chrome |
 | Manga archives (.cbz/.zip) | `--manga` | an LLM server (7-Zip for .cbr/.rar) |
 | Everything | `--all` | all of the above |
@@ -112,9 +112,11 @@ LLM_MODEL=Artemis-31B-v1.2              # exactly as listed at <LLM_BASE_URL>/mo
 LLM_API_KEY=                            # empty if your server has no auth; ${MY_TOKEN} reads an env var
 LLM_BACKEND=openai                      # openai | tabby | lmstudio (see below)
 
-# Video decensoring (optional)
+# Video decensoring (optional): Jasna and/or kukkiri
 JASNA_EXE=C:\Tools\jasna\jasna.exe
 JASNA_ARGS=--restoration-model-name ltx-4step
+KUKKIRI_EXE=E:\kukkiri\kukkiri.cmd
+KUKKIRI_ARGS=--model kiyo-ltx-v1
 ```
 
 `LLM_BACKEND` decides whether the tools manage the model for you:
@@ -128,9 +130,32 @@ JASNA_ARGS=--restoration-model-name ltx-4step
 
 Real environment variables override `.env`. Set `LJT_ENV_FILE` to use a different file.
 
-### 5. Jasna (only for decensoring)
+### 5. Decensoring: Jasna or kukkiri (optional)
 
-[Jasna](https://github.com/Kruk2/jasna) is a separate program (AGPL-3.0) that restores mosaic-censored video. This project only calls its command-line interface.
+Two separate programs can restore mosaic-censored video. This project only calls their command-line interfaces, so install whichever you want (or both):
+
+- **[Jasna](https://github.com/Kruk2/jasna)** (AGPL-3.0; its LTX models need a supporter license). Set `JASNA_EXE`.
+- **[kukkiri](https://github.com/treehog2/kukkiri)** (GPL-3.0; the kiyo-ltx weights are under the LTX-2.x Community License). Set `KUKKIRI_EXE`.
+
+Pick one per run with `--decensor-tool jasna|kukkiri`, or name a model with `--decensor-model`, which also picks the tool: `kiyo-ltx-v1` and `kiyo-v4` are kukkiri, `ltx-4step`, `ltx-8step`, `basicvsrpp` and the others are Jasna. Without either, `--decensor` uses `DECENSOR_TOOL` from `.env`, or whichever EXE is set (Jasna first).
+
+```bash
+./video.sh X.mp4 --decensor-model kiyo-ltx-v1 --subs   # kukkiri's kiyo-ltx-v1, then smart subtitles
+./video.sh X.mp4 --decensor-tool jasna                 # Jasna with JASNA_ARGS
+```
+
+#### kukkiri
+
+1. **Install.**
+   - **Windows:** run [kukkiri-setup.exe](https://huggingface.co/treehog/kukkiri/resolve/main/windows/kukkiri-setup.exe) (about 3 GB). It installs for your user, by default in `%LOCALAPPDATA%\Programs\kukkiri`; you can pick another folder.
+   - **Linux:** `git clone https://github.com/treehog2/kukkiri && cd kukkiri && ./install.sh`, or use its Docker image.
+2. **Point the tools at it.** Set `KUKKIRI_EXE` in `.env` to `kukkiri.cmd` in the install folder (Windows), or the `kukkiri` command (Linux).
+3. **Check it.** Run `kukkiri.cmd check` to test the GPU, driver, disk and ffmpeg.
+4. **First run.** Missing weights download on first use: about 245 MB for kiyo-v4 and about 15 GB for kiyo-ltx-v1. The first restore on a machine also spends 10 to 20 minutes preparing the GPU.
+
+kiyo-ltx-v1 sends small mosaics to kiyo and large ones to an LTX-2.5 model fine-tuned for mosaics; it needs 8 GB of VRAM or more and is slower below 32 GB. kukkiri checks each file first and skips one that looks uncensored or already restored, and some files turn out to have no mosaic to restore (it reports "0 of N frames restored"). In both cases the video tool carries on with the original and says so, instead of labelling an unchanged copy as decensored. Add `--skip-check` to `KUKKIRI_ARGS` to restore anyway. Its other options (`--sensitivity`, `--codec hevc`, `--max-1080p`, ...) go in `KUKKIRI_ARGS` too.
+
+#### Jasna
 
 1. **Download.** Get the latest release from [github.com/Kruk2/jasna/releases](https://github.com/Kruk2/jasna/releases).
    - On Windows with NVIDIA, that's `jasna-windows-<version>.7z.001` and `.002`. There are also Windows AMD and Linux NVIDIA/AMD packages.
@@ -169,7 +194,7 @@ The video tool does a set of independent steps. Name any combination of them; wi
 
 | Step | What it does |
 |---|---|
-| `--decensor` | Jasna mosaic restoration (needs `JASNA_EXE`) |
+| `--decensor` | mosaic restoration with Jasna or kukkiri (needs `JASNA_EXE` or `KUKKIRI_EXE`; `--decensor-tool` / `--decensor-model` pick which) |
 | `--opensubs` | existing subtitles from OpenSubtitles, synced to the audio (needs `OPENSUBTITLES_API_KEY`; see below) |
 | `--asr` | Japanese subtitles by speech recognition |
 | `--translate` | English subtitles by LLM translation of the best Japanese source: this run's `--asr`, an earlier transcript of the file, Japanese subtitles from OpenSubtitles, or a Japanese text track already in the video |

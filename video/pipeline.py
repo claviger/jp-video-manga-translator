@@ -74,6 +74,13 @@ JASNA_EXE = os.environ.get("JASNA_EXE", "")
 # For long, heavily mosaicked videos add "--ltx-auto-split 30": big mosaics get LTX, small ones BasicVSR++
 # (a 3.9 h film went from an 11 h estimate to 1.4 h on an RTX 5090).
 JASNA_EXTRA_ARGS = shlex.split(os.environ.get("JASNA_ARGS", "--restoration-model-name ltx-4step"))
+# kukkiri (github.com/treehog2/kukkiri): `kukkiri restore`. Models: kiyo-v4 (fast), kiyo-ltx-v1 (LTX-2.5 based,
+# clearest detail on large mosaics; ~15 GB of weights on first use). On Windows KUKKIRI_EXE is kukkiri.cmd.
+KUKKIRI_EXE = os.environ.get("KUKKIRI_EXE", "")
+KUKKIRI_EXTRA_ARGS = shlex.split(os.environ.get("KUKKIRI_ARGS", "--model kiyo-ltx-v1"))
+# jasna or kukkiri; empty = whichever has its EXE set (Jasna first). --decensor-tool / --decensor-model override.
+DECENSOR_TOOL = os.environ.get("DECENSOR_TOOL", "").strip().lower()
+DECENSOR_TOOLS = ("jasna", "kukkiri")
 
 WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "large-v3")  # faster-whisper name or a local CTranslate2 folder
 WHISPER_COMPUTE = os.environ.get("WHISPER_COMPUTE", "float16")  # float16 is needed on RTX 50-series (Blackwell)
@@ -214,6 +221,24 @@ def run(cmd):
     subprocess.run(cmd, check=True)
 
 
+def run_tee(cmd) -> str:
+    """Like run(), but also returns the combined output (passed through live, carriage-return progress included)."""
+    cmd = [str(c) for c in cmd]
+    print(">", " ".join(cmd), flush=True)
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    chunks = []
+    while True:
+        b = p.stdout.read1(65536)
+        if not b:
+            break
+        chunks.append(b)
+        sys.stdout.buffer.write(b)
+        sys.stdout.flush()
+    if p.wait() != 0:
+        raise subprocess.CalledProcessError(p.returncode, cmd)
+    return b"".join(chunks).decode("utf-8", "replace")
+
+
 def free_vram_for_jasna():
     """Before the GPU-heavy steps (Jasna, separation, Whisper), get the LLM out of VRAM where that's ours to do.
 
@@ -232,13 +257,61 @@ def free_vram_for_jasna():
                   flush=True)
 
 
-def decensor(src: Path, dst: Path):
-    if not JASNA_EXE or not Path(JASNA_EXE).is_file():
-        sys.exit("Decensoring needs Jasna: set JASNA_EXE in .env to jasna.exe (see README, 'Jasna'), or leave out "
-                 "--decensor.")
-    run([JASNA_EXE, "--input", src, "--output", dst, *JASNA_EXTRA_ARGS])
+def decensor_exe(tool: str) -> str:
+    return JASNA_EXE if tool == "jasna" else KUKKIRI_EXE
+
+
+def tool_for_model(model: str) -> str | None:
+    """The decensor tool a model name belongs to: kiyo-* is kukkiri, ltx*/basicvsrpp are Jasna."""
+    m = model.lower()
+    if m.startswith("kiyo"):
+        return "kukkiri"
+    if m.startswith("ltx") or m == "basicvsrpp":
+        return "jasna"
+    return None
+
+
+def with_model(args: list[str], flag: str, model: str | None) -> list[str]:
+    """`args` with any `flag VALUE` / `flag=VALUE` replaced by `flag model` (unchanged if model is None)."""
+    if not model:
+        return list(args)
+    out, skip = [], False
+    for x in args:
+        if skip:
+            skip = False
+        elif x == flag:
+            skip = True
+        elif not x.startswith(flag + "="):
+            out.append(x)
+    return out + [flag, model]
+
+
+def decensor(src: Path, dst: Path, tool: str, model: str | None = None) -> bool:
+    """Restore `src` into `dst` with Jasna or kukkiri. Returns False if kukkiri declined the file as having
+    nothing to restore (it then writes nothing and still exits 0)."""
+    exe = decensor_exe(tool)
+    if not exe or not Path(exe).is_file():
+        var = "JASNA_EXE" if tool == "jasna" else "KUKKIRI_EXE"
+        sys.exit(f"Decensoring with {tool} needs {var} in .env (see README, 'Decensoring'), or leave out --decensor.")
+    if tool == "jasna":
+        run([exe, "--input", src, "--output", dst, *with_model(JASNA_EXTRA_ARGS, "--restoration-model-name", model)])
+    else:
+        log = run_tee([exe, "restore", src, "-o", dst, *with_model(KUKKIRI_EXTRA_ARGS, "--model", model)])
+        if not dst.exists():
+            print("Note: kukkiri found nothing to restore (the video looks uncensored or already restored), so it "
+                  "continues with the video as it is. Add --skip-check to KUKKIRI_ARGS to restore anyway.", flush=True)
+            return False
+        # With no mosaic found it still writes a re-encoded copy ("done: ... (0 of 694 frames restored, ...)");
+        # drop it rather than label an unchanged video as decensored
+        m = re.findall(r"\((\d+) of (\d+) frames restored", log)
+        if m and int(m[-1][0]) == 0:
+            dst.unlink()
+            print("Note: kukkiri found no mosaic to restore (0 frames), so it continues with the video as it is.",
+                  flush=True)
+            return False
     if not dst.exists():
-        sys.exit(f"Jasna finished but {dst} was not found. Check Jasna's log and output naming.")
+        sys.exit(f"{tool} finished but {dst} was not found. Check its log and output naming.")
+    return True
 
 
 # ---------------- SRT helpers ----------------
@@ -999,7 +1072,7 @@ class Steps:
 
 
 def resolve_steps(a) -> Steps:
-    s = Steps(decensor=a.decensor, smart_subs=a.subs, opensubs=a.opensubs, asr=a.asr, translate=a.translate,
+    s = Steps(decensor=a.decensor or bool(a.decensor_tool_arg) or bool(a.decensor_model), smart_subs=a.subs, opensubs=a.opensubs, asr=a.asr, translate=a.translate,
               convert=a.convert or bool(a.format) or bool(a.reencode))
     if a.transcribe_only:  # old flag: Japanese transcript only, as an SRT
         s.asr, a.no_mux = True, True
@@ -1125,10 +1198,13 @@ def process_file(src: Path, root: Path, steps: Steps, a, llm_session: LLMSession
         restored = work / f"{base}.restored.mp4"
         if restored.exists():
             print(f"Reusing decensored video: {restored}", flush=True)
+            video, decensored = temp(restored), True
         else:
             free_vram_for_jasna()
-            decensor(src, restored)
-        video, decensored = temp(restored), True
+            print(f"Decensoring with {a.decensor_tool}" + (f" ({a.decensor_model})" if a.decensor_model else ""),
+                  flush=True)
+            if decensor(src, restored, a.decensor_tool, a.decensor_model):
+                video, decensored = temp(restored), True
 
     # 2. Existing subtitles (OpenSubtitles)
     os_tracks = []
@@ -1225,11 +1301,12 @@ def process_file(src: Path, root: Path, steps: Steps, a, llm_session: LLMSession
             if steps.decensor and not a.restored and video != src:
                 finals.append(video)
             temps = [t for t in temps if t not in finals]
-        elif not subs and not steps.convert and not steps.decensor:
-            print("No subtitles were produced, so there's nothing to write for this file.", flush=True)
-        elif steps.decensor and not subs and not steps.convert and not a.restored:
+        elif not subs and not steps.convert and (not steps.decensor or not decensored):
+            # Nothing changed: no subtitles, no conversion, and no decensor (or the decensor tool declined the file)
+            print("Nothing was produced for this file, so there's nothing to write.", flush=True)
+        elif steps.decensor and not subs and not steps.convert and not a.restored and video != src:
             final = output_name(src, base, steps, a, True, False, out_dir)
-            os.replace(video, final)  # decensor only: Jasna's output is the result
+            os.replace(video, final)  # decensor only: the decensor tool's output is the result
             temps.remove(video)
             finals = [final]
         else:
@@ -1258,6 +1335,8 @@ steps (combine any of them; with none, --subs is assumed):
                                               speech recognition + translation
   video.sh X.mp4 --decensor --subs            decensor, then smart subtitles
   video.sh X.mp4 --decensor                   decensor only (writes X.decensored.mp4)
+  video.sh X.mp4 --decensor-model kiyo-ltx-v1 decensor with kukkiri's kiyo-ltx-v1 model
+  video.sh X.mp4 --decensor-tool jasna --subs decensor with Jasna, then smart subtitles
   video.sh X.mp4 --asr                        Japanese subtitles only (no LLM)
   video.sh X.mp4 --asr --translate            always transcribe and translate, even if OpenSubtitles has subs
   video.sh X.mkv --translate                  translate the Japanese text track already in the file
@@ -1286,7 +1365,15 @@ def parse_args():
     ap.add_argument("inputs", nargs="+", type=Path, help="video files and/or folders")
 
     g = ap.add_argument_group("steps")
-    g.add_argument("--decensor", action="store_true", help="decensor with Jasna (JASNA_EXE in .env)")
+    g.add_argument("--decensor", action="store_true",
+                   help="decensor with Jasna or kukkiri (JASNA_EXE / KUKKIRI_EXE in .env; see --decensor-tool)")
+    g.add_argument("--decensor-tool", dest="decensor_tool_arg", choices=DECENSOR_TOOLS,
+                   help="which decensor program to use (implies --decensor). Default: DECENSOR_TOOL from .env, else "
+                        "whichever of JASNA_EXE / KUKKIRI_EXE is set, Jasna first")
+    g.add_argument("--decensor-model", metavar="NAME",
+                   help="decensor model (implies --decensor), passed as Jasna's --restoration-model-name or kukkiri's "
+                        "--model and picking the tool from the name: kiyo-ltx-v1 / kiyo-v4 are kukkiri, "
+                        "ltx-4step / ltx-8step / basicvsrpp etc. are Jasna")
     g.add_argument("--subs", action="store_true",
                    help="smart subtitles: OpenSubtitles if it has subtitles that sync well, else speech recognition "
                         "+ translation (the default when no step is named)")
@@ -1365,7 +1452,15 @@ def parse_args():
     a.out_dir = a.out_dir.resolve() if a.out_dir else None
     if a.flatten and not a.out_dir:
         ap.error("--flatten needs --out-dir")
-    if a.decensor and a.skip_decensor:
+    # Which decensor tool: --decensor-tool, else the one --decensor-model belongs to, else .env
+    by_model = tool_for_model(a.decensor_model) if a.decensor_model else None
+    if a.decensor_tool_arg and by_model and a.decensor_tool_arg != by_model:
+        ap.error(f"--decensor-model {a.decensor_model} is a {by_model} model, not {a.decensor_tool_arg}")
+    a.decensor_tool = (a.decensor_tool_arg or by_model or DECENSOR_TOOL
+                       or ("jasna" if JASNA_EXE else "kukkiri" if KUKKIRI_EXE else "jasna"))
+    if a.decensor_tool not in DECENSOR_TOOLS:
+        ap.error(f"DECENSOR_TOOL={a.decensor_tool!r} in .env: use jasna or kukkiri")
+    if (a.decensor or a.decensor_tool_arg or a.decensor_model) and a.skip_decensor:
         ap.error("--decensor and --skip-decensor contradict each other")
     return a
 
@@ -1384,8 +1479,11 @@ def main():
         sys.exit(f"{', '.join(single_only)} only work with a single input file ({len(inputs)} found).")
 
     # Fail on missing settings now, not after hours of decensoring and transcription
-    if steps.decensor and not a.restored and (not JASNA_EXE or not Path(JASNA_EXE).is_file()):
-        sys.exit("--decensor needs Jasna: set JASNA_EXE in .env to jasna.exe (see README, 'Jasna').")
+    exe = decensor_exe(a.decensor_tool)
+    if steps.decensor and not a.restored and (not exe or not Path(exe).is_file()):
+        var, what = (("JASNA_EXE", "jasna.exe") if a.decensor_tool == "jasna" else ("KUKKIRI_EXE", "kukkiri.cmd"))
+        sys.exit(f"--decensor with {a.decensor_tool} needs {var} in .env set to {what} (see README, 'Decensoring')"
+                 + (f"; it's set to {exe}, which doesn't exist." if exe else "."))
     if steps.translate and not a.en_srt:
         make_llm(a.model)
     elif steps.smart_subs and not a.no_translate_fallback and (not LLM_BASE_URL or not (a.model or LLM_MODEL)):
@@ -1407,7 +1505,7 @@ def main():
         sys.exit("These outputs would collide (same name from different folders; drop --flatten or rename):\n  "
                  + "\n  ".join(str(d) for d in sorted(dupes)))
 
-    named = [n for n, on in (("decensor", steps.decensor), ("smart subtitles", steps.smart_subs),
+    named = [n for n, on in ((f"decensor ({a.decensor_tool})", steps.decensor), ("smart subtitles", steps.smart_subs),
                              ("OpenSubtitles", steps.opensubs), ("speech recognition", steps.asr),
                              ("translation", steps.translate), ("convert", steps.convert)) if on]
     print(f"{len(plan)} video(s); steps: {', '.join(named)}", flush=True)

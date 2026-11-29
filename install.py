@@ -182,7 +182,8 @@ def read_env() -> dict:
                 v = v.split(" #", 1)[0].strip().strip("'\"")
                 env[k.strip()] = re.sub(r"\$\{(\w+)\}", lambda m: os.environ.get(m.group(1), ""), v)
     # Real environment variables override the file, same as in the tools
-    for k in ("LLM_BASE_URL", "LLM_MODEL", "LLM_API_KEY", "LLM_BACKEND", "JASNA_EXE", "OPENSUBTITLES_API_KEY"):
+    for k in ("LLM_BASE_URL", "LLM_MODEL", "LLM_API_KEY", "LLM_BACKEND", "JASNA_EXE", "KUKKIRI_EXE",
+              "OPENSUBTITLES_API_KEY"):
         if os.environ.get(k):
             env[k] = os.environ[k]
     return env
@@ -202,12 +203,13 @@ def final_checks(video: bool, manga: bool):
     if video:
         if not shutil.which("ffmpeg"):
             todo.append("Install ffmpeg and put it on PATH (README: 'Other tools').")
-        jasna = env.get("JASNA_EXE", "")
-        if not jasna:
-            todo.append("Optional: install Jasna and set JASNA_EXE in .env to decensor videos (README: 'Jasna'). "
-                        "Without it, videos are subtitled as they are.")
-        elif not Path(jasna).is_file():
-            todo.append(f"JASNA_EXE in .env points to {jasna}, which doesn't exist.")
+        tools = {k: env.get(k, "") for k in ("JASNA_EXE", "KUKKIRI_EXE")}
+        if not any(tools.values()):
+            todo.append("Optional: install Jasna or kukkiri and set JASNA_EXE or KUKKIRI_EXE in .env to decensor "
+                        "videos (README: 'Decensoring'). Without one, --decensor isn't available.")
+        for k, path in tools.items():
+            if path and not Path(path).is_file():
+                todo.append(f"{k} in .env points to {path}, which doesn't exist.")
         if not env.get("OPENSUBTITLES_API_KEY"):
             todo.append("Optional: set OPENSUBTITLES_API_KEY in .env to use existing subtitles from OpenSubtitles when "
                         "there are some, instead of transcribing (README: 'Existing subtitles').")
